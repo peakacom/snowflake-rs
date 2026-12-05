@@ -17,7 +17,9 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, StructArray, TimestampMicrosecondArray};
+use arrow_array::{
+    Array, ArrayRef, Int32Array, Int64Array, StructArray, TimestampMicrosecondArray,
+};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use base64::Engine;
@@ -752,11 +754,13 @@ mod tests {
             Field::new("epoch", DataType::Int64, true),
             Field::new("fraction", DataType::Int32, true),
         ]);
-        let struct_array =
-            StructArray::new(fields.clone(), vec![epoch, fraction], None);
+        let struct_array = StructArray::new(fields.clone(), vec![epoch, fraction], None);
 
         let mut meta = HashMap::new();
-        meta.insert(SNOWFLAKE_LOGICAL_TYPE_KEY.to_string(), SNOWFLAKE_TIMESTAMP_NTZ.to_string());
+        meta.insert(
+            SNOWFLAKE_LOGICAL_TYPE_KEY.to_string(),
+            SNOWFLAKE_TIMESTAMP_NTZ.to_string(),
+        );
         meta.insert(SNOWFLAKE_SCALE_KEY.to_string(), "9".to_string());
 
         let field = Field::new("ts", DataType::Struct(fields), true).with_metadata(meta);
@@ -829,6 +833,68 @@ mod tests {
         assert_eq!(ts.value(0), 1_767_322_445_123_456);
         assert!(ts.is_null(1));
         assert_eq!(ts.value(2), 0);
+    }
+
+    #[test]
+    fn deserialize_arrow_ipc_flattens_sliced_timestamp_ntz_and_preserves_metadata() {
+        use arrow_ipc::writer::StreamWriter;
+
+        // Exercise the public decode boundary, including the IPC reader, with
+        // a sliced batch rather than only testing the flatten helper directly.
+        let (field, column) = ntz_struct_column(
+            vec![Some(0), Some(1_767_322_445), None, Some(-1)],
+            vec![Some(0), Some(123_456_789), None, Some(123_456_789)],
+        );
+        let mut metadata = field.metadata().clone();
+        metadata.insert("semantic_type".to_string(), "event_time".to_string());
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                field.with_metadata(metadata),
+                Field::new("id", DataType::Int64, false),
+            ],
+            HashMap::from([("source".to_string(), "synthetic".to_string())]),
+        ));
+        let ids = Arc::new(Int64Array::from(vec![9, 10, 11, 12])) as ArrayRef;
+        let batch = RecordBatch::try_new(schema.clone(), vec![column, ids])
+            .unwrap()
+            .slice(1, 3);
+        let mut ipc = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let QueryResult::Arrow(batches) = RawQueryResult::Bytes(vec![Bytes::from(ipc)])
+            .deserialize_arrow()
+            .unwrap()
+        else {
+            panic!("IPC payload must produce Arrow batches");
+        };
+        assert_eq!(batches.len(), 1);
+        let decoded = &batches[0];
+        let timestamps = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(
+            timestamps.iter().collect::<Vec<_>>(),
+            vec![Some(1_767_322_445_123_456), None, Some(-876_544)]
+        );
+        let ids = decoded
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values().as_ref(), &[10, 11, 12]);
+        let decoded_schema = decoded.schema();
+        assert_eq!(decoded_schema.metadata(), schema.metadata());
+        assert_eq!(
+            decoded_schema.field(0).metadata(),
+            &HashMap::from([("semantic_type".to_string(), "event_time".to_string())])
+        );
+        assert!(decoded_schema.field(0).is_nullable());
     }
 
     #[test]
